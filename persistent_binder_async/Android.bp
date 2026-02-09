@@ -32,3 +32,20 @@ rust_library {
     ],
     vendor_available: true,
 }
+
+rust_test {
+    name: "persistent_binder_async_test",
+    defaults: ["sdv@rust_defaults"],
+    crate_name: "persistent_binder_async",
+    srcs: ["lib.rs"],
+    test_suites: ["general-tests"],
+    auto_gen_config: true,
+    rustlibs: [
+        "liblog_rust",
+        "libmockall",
+        "libbinder_rs",
+        "libbinder_tokio_rs",
+        "libsdv_status_rs",
+        "libtokio",
+    ],
+}

@@ -20,10 +20,14 @@ use apex_aidl_interface::aidl::android::apex::{
     ApexInfo::ApexInfo, ApexInfoList::ApexInfoList, ApexSessionInfo::ApexSessionInfo,
 };
 use async_trait::async_trait;
-use binder::Strong;
+use binder::{StatusCode, Strong};
 use binder_tokio::Tokio;
 use mockall::automock;
+use persistent_binder_async::{lock_or_err, PersistentBinderAsync};
 use sdv_status_rs::{derive, SdvResult, SdvStatus, SdvStatusCode};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 #[automock]
 #[async_trait]
@@ -66,22 +70,28 @@ pub trait ApexService: Send + Sync {
 }
 
 pub struct BinderApexService {
-    apex_service: Strong<dyn IApexServiceAsync<Tokio>>,
+    apex_service: Arc<PersistentBinderAsync<dyn IApexServiceAsync<Tokio>>>,
 }
 
 impl BinderApexService {
     pub async fn new() -> SdvResult<Self> {
-        const DESCRIPTOR: &str = "apexservice";
+        Ok(BinderApexService {
+            apex_service: PersistentBinderAsync::new(BinderApexService::get_binder_service).await?,
+        })
+    }
 
-        let apex_service: Strong<dyn IApexServiceAsync<Tokio>> =
-            binder_tokio::wait_for_interface(DESCRIPTOR).await.map_err(|e| {
-                SdvStatus::with_message(
-                    SdvStatusCode::Unavailable,
-                    format!("Failed to find IApexService interface: {e}"),
-                )
-            })?;
-
-        Ok(BinderApexService { apex_service })
+    fn get_binder_service() -> Pin<
+        Box<
+            dyn Future<Output = Result<Strong<dyn IApexServiceAsync<Tokio>>, StatusCode>>
+                + Send
+                + Sync
+                + 'static,
+        >,
+    > {
+        Box::pin(async {
+            const DESCRIPTOR: &str = "apexservice";
+            binder_tokio::wait_for_interface::<dyn IApexServiceAsync<Tokio>>(DESCRIPTOR).await
+        })
     }
 }
 
@@ -92,6 +102,8 @@ impl ApexService for BinderApexService {
         session_id: i32,
         child_session_ids: &[i32],
     ) -> SdvResult<ApexInfoList> {
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
         let params = ApexSessionParams {
             sessionId: session_id,
             childSessionIds: child_session_ids.to_vec(),
@@ -100,7 +112,7 @@ impl ApexService for BinderApexService {
 
         let mut packages = ApexInfoList::default();
 
-        self.apex_service.submitStagedSession(&params, &mut packages).await.map_err(derive!(
+        apex_service.submitStagedSession(&params, &mut packages).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::submitStagedSession({}) failed", session_id)
         ))?;
@@ -109,56 +121,72 @@ impl ApexService for BinderApexService {
     }
 
     async fn mark_staged_session_ready(&self, session_id: i32) -> SdvResult<()> {
-        self.apex_service.markStagedSessionReady(session_id).await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.markStagedSessionReady(session_id).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::markStagedSessionReady({}) failed", session_id)
         ))
     }
 
     async fn mark_staged_session_successful(&self, session_id: i32) -> SdvResult<()> {
-        self.apex_service.markStagedSessionSuccessful(session_id).await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.markStagedSessionSuccessful(session_id).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::markStagedSessionSuccessful({}) failed", session_id)
         ))
     }
 
     async fn abort_staged_session(&self, session_id: i32) -> SdvResult<()> {
-        self.apex_service.abortStagedSession(session_id).await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.abortStagedSession(session_id).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::abortStagedSession({}) failed", session_id)
         ))
     }
 
     async fn revert_active_sessions(&self) -> SdvResult<()> {
-        self.apex_service.revertActiveSessions().await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.revertActiveSessions().await.map_err(derive!(
             SdvStatusCode::Internal,
             "IApexService::revertActiveSessions() failed"
         ))
     }
 
     async fn get_staged_session_info(&self, session_id: i32) -> SdvResult<ApexSessionInfo> {
-        self.apex_service.getStagedSessionInfo(session_id).await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.getStagedSessionInfo(session_id).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::getStagedSessionInfo({}) failed", session_id)
         ))
     }
 
     async fn get_active_packages(&self) -> SdvResult<Vec<ApexInfo>> {
-        self.apex_service.getActivePackages().await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.getActivePackages().await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::getActivePackages() failed")
         ))
     }
 
     async fn mark_boot_successful(&self) -> SdvResult<()> {
-        self.apex_service.markBootCompleted().await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.markBootCompleted().await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::markBootCompleted() failed")
         ))
     }
 
     async fn unstage_packages(&self, active_package_paths: &[String]) -> SdvResult<()> {
-        self.apex_service.unstagePackages(active_package_paths).await.map_err(derive!(
+        lock_or_err!(self, apex_service, "IApexService service unavailable");
+
+        apex_service.unstagePackages(active_package_paths).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IApexService::unstagePackages({:#?}) failed", active_package_paths)
         ))

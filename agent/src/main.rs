@@ -38,7 +38,7 @@ use sdv_comms::id::ServiceFqin;
 use sdv_comms::ContextRef;
 use sdv_mw_rs_com_android_sdv_update_manager_update_manager_agent::UpdateManagerAgent;
 use sdv_mw_rs_sdv_comms::SdvComms;
-use sdv_status_rs::SdvResult;
+use sdv_status_rs::{SdvResult, SdvStatus, SdvStatusCode};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
@@ -53,7 +53,12 @@ use vsidl_update_manager_listener_service_client_provider::VSIDLUpdateManagerLis
 const APP_STAGING_DIR: &str = "/data/app-staging";
 
 async fn run() -> SdvResult<()> {
-    sdv_log::init_logger("sdv_update_manager_agent").expect("Failed to initialize logger");
+    sdv_log::init_logger("sdv_update_manager_agent").map_err(|e| {
+        SdvStatus::with_message(
+            SdvStatusCode::Internal,
+            format!("Failed to initialize logger: {e:?}"),
+        )
+    })?;
     binder::ProcessState::start_thread_pool();
     sdv_comms_ctx::wait_for_agents()?;
 
@@ -96,7 +101,13 @@ async fn run() -> SdvResult<()> {
     let _update_manager_agent =
         UpdateManagerAgent::new(comms.clone(), (update_manager_service_impl.clone(),))
             .await
-            .map(Arc::new);
+            .map(Arc::new)
+            .map_err(|e| {
+                SdvStatus::with_message(
+                    SdvStatusCode::Internal,
+                    format!("Failed to create UpdateManagerAgent: {e:?}"),
+                )
+            })?;
 
     let start_message = "sdv_update_manager_agent has started successfully";
     debug!("{start_message}");

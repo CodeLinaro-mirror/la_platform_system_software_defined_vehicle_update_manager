@@ -297,14 +297,9 @@ impl UpdateState {
         let state_bytes = update_manager_context
             .write_to_bytes()
             .map_err(|e| sdv_error("Failed to serialize state to proto", e))?;
-        get_atomic_file(path)?.write_all(&state_bytes).map_err(|e| {
-            sdv_error(
-                "
-
-            state.on_recover(Failed to write state to disk",
-                e,
-            )
-        })?;
+        get_atomic_file(path)?
+            .write_all(&state_bytes)
+            .map_err(|e| sdv_error("Failed to write state to disk", e))?;
         Ok(())
     }
 
@@ -327,12 +322,12 @@ impl UpdateState {
     }
 }
 
-fn sdv_error(message: &str, cause: impl Error + Send + Sync + 'static) -> SdvResult<()> {
-    Err(SdvStatus::with_cause_and_message(SdvStatusCode::InvalidArgument, cause, message))
+fn sdv_error(message: &str, cause: impl Error + Send + Sync + 'static) -> SdvStatus {
+    SdvStatus::with_cause_and_message(SdvStatusCode::InvalidArgument, cause, message)
 }
 
 fn get_atomic_file(path: &Path) -> SdvResult<AtomicFileImpl> {
-    Ok(AtomicFileImpl::new(path).map_err(|e| sdv_error("Failed to read state from disk", e))?)
+    AtomicFileImpl::new(path).map_err(|e| sdv_error("Failed to read state from disk", e))
 }
 
 #[async_trait]

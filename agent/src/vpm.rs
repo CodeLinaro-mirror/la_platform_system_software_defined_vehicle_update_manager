@@ -43,10 +43,14 @@ impl IPowerStateReportListener for BinderPowerStateReportListener {
         let (response_sender, response_receiver) = oneshot::channel();
 
         {
-            let mut power_state_report_processing_complete_sender = self
-                .power_state_report_processing_complete_sender
-                .lock()
-                .expect("Could not lock on power_state_report_processing_complete_sender");
+            let mut power_state_report_processing_complete_sender =
+                self.power_state_report_processing_complete_sender.lock().map_err(|e| {
+                    error!("Mutex poisoned: {e:?}");
+                    Status::new_service_specific_error_str(
+                        StatusCode::BAD_VALUE as i32,
+                        Some("Mutex poisoned"),
+                    )
+                })?;
             *power_state_report_processing_complete_sender = Some(response_sender);
         }
 
@@ -126,10 +130,13 @@ impl BinderPowerStateClient {
         );
 
         {
-            let power_state_client_service = _power_state_client_service
-                .get_binder()
-                .lock()
-                .expect("Could not lock on _power_state_client_service");
+            let power_state_client_service =
+                _power_state_client_service.get_binder().lock().map_err(|e| {
+                    SdvStatus::with_message(
+                        SdvStatusCode::Internal,
+                        format!("Mutex poisoned: {e:?}"),
+                    )
+                })?;
 
             // NOTE: A failure to subscribe to power state reports is only logged. It does not
             // block the service from starting. If a bad update has been applied and VPM isn't
@@ -164,10 +171,13 @@ impl BinderPowerStateClient {
 impl PowerStateClient for BinderPowerStateClient {
     fn power_state_report_processing_complete(&self) -> SdvResult<()> {
         let sender_option = {
-            let mut power_state_report_processing_complete_sender = self
-                .power_state_report_processing_complete_sender
-                .lock()
-                .expect("Could not lock on power_state_report_processing_complete_sender");
+            let mut power_state_report_processing_complete_sender =
+                self.power_state_report_processing_complete_sender.lock().map_err(|e| {
+                    SdvStatus::with_message(
+                        SdvStatusCode::Internal,
+                        format!("Mutex poisoned: {e:?}"),
+                    )
+                })?;
             power_state_report_processing_complete_sender.take()
         };
 

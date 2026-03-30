@@ -1828,42 +1828,11 @@ mod tests {
         )
         .await;
 
-        // Wait for the prepare step to finish
-        let update_state_start =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_progress =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_state_end =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
         // THEN the prepare request should succeed and the UpdateEngine system API
         // should be called with the correct payload details.
         assert!(result.is_ok());
 
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_start:?}");
-        }
-
-        if let StatusUpdate::UpdateProgress(update_progress) = update_progress {
-            assert_eq!(update_progress.status_code, IDLE);
-            assert_eq!(update_progress.percentage, STATUS_UPDATE_PERCENTAGE_ACTIVE);
-        } else {
-            panic!("Unexpected StatusUpdate: {update_progress:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_COMPLETE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_end:?}");
-        }
+        assert_prepare_success(&mut ctx).await;
 
         // Callbacks should only be sent if the service changes states. After the above state
         // changes, no more state changes should occur. Verify this by ensuring no pending

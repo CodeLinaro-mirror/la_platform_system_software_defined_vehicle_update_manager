@@ -218,4 +218,88 @@ impl StateMachine {
     }
 }
 
-// TODO b/379521848 Add unit tests
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update_manager_state::{UpdateManagerEvent, UpdateState};
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, oneshot, Mutex};
+
+    #[test]
+    fn test_event_queue_item_new() {
+        let event = UpdateManagerEvent::Init(true);
+        let (tx, _rx) = oneshot::channel();
+        let item = EventQueueItem::new(event.clone(), Some(tx));
+
+        if let UpdateManagerEvent::Init(recovery) = item.event {
+            assert!(recovery);
+        } else {
+            panic!("Unexpected event type");
+        }
+        assert!(item.sender.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_send_event_queue_item() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let event = UpdateManagerEvent::Init(false);
+        let item = EventQueueItem::new(event, None);
+
+        send_event_queue_item(&tx, item);
+        let received = rx.recv().await.expect("Did not receive event");
+        if let UpdateManagerEvent::Init(recovery) = received.event {
+            assert!(!recovery);
+        } else {
+            panic!("Unexpected event type");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_state_machine_handle_event() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(UpdateState::new()));
+        let sm = StateMachine { event_queue_sender: tx, state };
+
+        let result = sm.handle_event(UpdateManagerEvent::Init(false));
+        assert!(result.is_ok());
+
+        let received = rx.recv().await.expect("Did not receive event");
+        if let UpdateManagerEvent::Init(recovery) = received.event {
+            assert!(!recovery);
+        } else {
+            panic!("Unexpected event type");
+        }
+        assert!(received.sender.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_state_machine_handle_event_and_wait_for_response() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(UpdateState::new()));
+        let sm = StateMachine { event_queue_sender: tx, state };
+
+        let event = UpdateManagerEvent::Init(true);
+        let sm_handle =
+            tokio::spawn(async move { sm.handle_event_and_wait_for_response(event).await });
+
+        let received = rx.recv().await.expect("Did not receive event");
+        assert!(received.sender.is_some());
+
+        // Simulate task success
+        received.sender.unwrap().send(Ok(())).unwrap();
+
+        let result = sm_handle.await.expect("Task panicked");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_state_machine_get_state() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let initial_state = UpdateState::new();
+        let state = Arc::new(Mutex::new(initial_state.clone()));
+        let sm = StateMachine { event_queue_sender: tx, state };
+
+        let state = sm.get_state().await;
+        assert_eq!(state.value(), initial_state.value());
+    }
+}

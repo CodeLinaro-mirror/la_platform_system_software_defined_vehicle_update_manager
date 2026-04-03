@@ -1182,6 +1182,39 @@ mod tests {
         }
     }
 
+    // Helper function for common setup of system update tests
+    async fn setup_system_update_environment(
+        temp_dirs: &TempDirs,
+    ) -> (TestContext, UpdateManagerServiceImpl, SystemUpdatePayloadProto) {
+        let mut mock_services = MockServices::new();
+        mock_services
+            .boot_control_service
+            .expect_get_current_slot()
+            .times(1)
+            .returning(|| Ok(/* initial_boot_slot=*/ 1));
+        mock_services
+            .power_state_client
+            .expect_power_state_report_processing_complete()
+            .times(1)
+            .returning(|| Ok(()));
+        mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
+
+        let (mut ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
+        let service_impl = UpdateManagerServiceImpl::new_with_paths(
+            init,
+            temp_dirs.ota_package.path(),
+            &ctx.save_state_path,
+        )
+        .await
+        .unwrap();
+
+        let requested_system_update_payload = make_system_update_payload();
+
+        subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
+
+        (ctx, service_impl, requested_system_update_payload)
+    }
+
     async fn assert_prepare_success(ctx: &mut TestContext) {
         // Wait for the prepare step to finish
         let update_state_start =
@@ -1789,31 +1822,8 @@ mod tests {
     async fn test_system_update_prepare_succeeds() {
         // GIVEN that a valid system update is present on the system
         let temp_dirs = TempDirs::new();
-        let mut mock_services = MockServices::new();
-        mock_services
-            .boot_control_service
-            .expect_get_current_slot()
-            .times(1)
-            .returning(|| Ok(/* initial_boot_slot=*/ 1));
-        mock_services
-            .power_state_client
-            .expect_power_state_report_processing_complete()
-            .times(1)
-            .returning(|| Ok(()));
-        mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
-        let (mut ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
-        let service_impl = UpdateManagerServiceImpl::new_with_paths(
-            init,
-            temp_dirs.ota_package.path(),
-            &ctx.save_state_path,
-        )
-        .await
-        .unwrap();
-
-        let requested_system_update_payload = make_system_update_payload();
-
-        subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
+        let (mut ctx, service_impl, requested_system_update_payload) =
+            setup_system_update_environment(&temp_dirs).await;
 
         // WHEN a prepare request is sent
         let result = UpdateManagerService::Prepare(
@@ -1828,42 +1838,11 @@ mod tests {
         )
         .await;
 
-        // Wait for the prepare step to finish
-        let update_state_start =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_progress =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_state_end =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
         // THEN the prepare request should succeed and the UpdateEngine system API
         // should be called with the correct payload details.
         assert!(result.is_ok());
 
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_start:?}");
-        }
-
-        if let StatusUpdate::UpdateProgress(update_progress) = update_progress {
-            assert_eq!(update_progress.status_code, IDLE);
-            assert_eq!(update_progress.percentage, STATUS_UPDATE_PERCENTAGE_ACTIVE);
-        } else {
-            panic!("Unexpected StatusUpdate: {update_progress:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_COMPLETE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_end:?}");
-        }
+        assert_prepare_success(&mut ctx).await;
 
         // Callbacks should only be sent if the service changes states. After the above state
         // changes, no more state changes should occur. Verify this by ensuring no pending

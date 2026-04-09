@@ -24,7 +24,7 @@ use std::path::Path;
 // validate_argument!(x >= 0, "x should be greater than or equal to zero");
 // validate_argument!(y < 0, "y should be less than zero");
 macro_rules! validate_argument {
-    ($argument_condition:expr, $error_message:expr) => {
+    ($argument_condition:expr_2021, $error_message:expr_2021) => {
         if !($argument_condition) {
             return Err(SdvStatus::with_message(SdvStatusCode::InvalidArgument, $error_message));
         }

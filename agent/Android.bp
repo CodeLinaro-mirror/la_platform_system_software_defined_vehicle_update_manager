@@ -38,6 +38,7 @@ rust_defaults {
         "liblog_rust",
         "libmockall",
         "libpersistent_binder",
+        "libpersistent_binder_async",
         "libprotobuf",
         "librand",
         "librustutils",

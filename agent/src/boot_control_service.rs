@@ -14,12 +14,18 @@
  * limitations under the License.
  */
 
-use android_hardware_boot::aidl::android::hardware::boot::IBootControl::IBootControlAsync;
+use android_hardware_boot::aidl::android::hardware::boot::IBootControl::{
+    BpBootControl, IBootControlAsync,
+};
 use async_trait::async_trait;
-use binder::Strong;
+use binder::{StatusCode, Strong};
 use binder_tokio::Tokio;
 use mockall::automock;
+use persistent_binder_async::{lock_or_err, PersistentBinderAsync};
 use sdv_status_rs::{derive, SdvResult, SdvStatus, SdvStatusCode};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 /// Given a boot slot, get its opposite slot.
 ///
@@ -71,45 +77,62 @@ pub trait BootControlService: Send + Sync {
 }
 
 pub struct BinderBootControlService {
-    boot_control_service: Strong<dyn IBootControlAsync<Tokio>>,
+    boot_control_service: Arc<PersistentBinderAsync<dyn IBootControlAsync<Tokio>>>,
 }
 
 impl BinderBootControlService {
     pub async fn new() -> SdvResult<Self> {
-        const DESCRIPTOR: &str = "android.hardware.boot.IBootControl/default";
+        Ok(BinderBootControlService {
+            boot_control_service: PersistentBinderAsync::new(
+                BinderBootControlService::get_binder_service,
+            )
+            .await?,
+        })
+    }
 
-        let boot_control_service: Strong<dyn IBootControlAsync<Tokio>> =
-            binder_tokio::wait_for_interface(DESCRIPTOR).await.map_err(|e| {
-                SdvStatus::with_message(
-                    SdvStatusCode::Unavailable,
-                    format!("Failed to find IBootControl interface: {e}"),
-                )
-            })?;
-
-        Ok(BinderBootControlService { boot_control_service })
+    fn get_binder_service() -> Pin<
+        Box<
+            dyn Future<Output = Result<Strong<dyn IBootControlAsync<Tokio>>, StatusCode>>
+                + Send
+                + Sync
+                + 'static,
+        >,
+    > {
+        Box::pin(async {
+            let descriptor =
+                String::from(<BpBootControl as IBootControlAsync<Tokio>>::get_descriptor())
+                    + "/default";
+            binder_tokio::wait_for_interface::<dyn IBootControlAsync<Tokio>>(&descriptor).await
+        })
     }
 }
 
 #[async_trait]
 impl BootControlService for BinderBootControlService {
     async fn get_current_slot(&self) -> SdvResult<i32> {
-        let current_slot = self
-            .boot_control_service
+        lock_or_err!(self, boot_control_service, "IBootControl service unavailable");
+
+        let current_slot = boot_control_service
             .getCurrentSlot()
             .await
             .map_err(derive!(SdvStatusCode::Internal, "IBootControl::getCurrentSlot() failed"))?;
 
         Ok(current_slot)
     }
+
     async fn set_active_boot_slot(&self, slot_id: i32) -> SdvResult<()> {
-        self.boot_control_service.setActiveBootSlot(slot_id).await.map_err(derive!(
+        lock_or_err!(self, boot_control_service, "IBootControl service unavailable");
+
+        boot_control_service.setActiveBootSlot(slot_id).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IBootControl::setActiveBootSlot({}) failed", slot_id)
         ))?;
         Ok(())
     }
     async fn mark_boot_successful(&self) -> SdvResult<()> {
-        self.boot_control_service.markBootSuccessful().await.map_err(derive!(
+        lock_or_err!(self, boot_control_service, "IBootControl service unavailable");
+
+        boot_control_service.markBootSuccessful().await.map_err(derive!(
             SdvStatusCode::Internal,
             "IBootControl::markBootSuccessful() failed"
         ))?;
@@ -117,8 +140,10 @@ impl BootControlService for BinderBootControlService {
     }
 
     async fn is_slot_marked_successful(&self, slot: i32) -> SdvResult<bool> {
+        lock_or_err!(self, boot_control_service, "IBootControl service unavailable");
+
         let is_slot_marked_successful =
-            self.boot_control_service.isSlotMarkedSuccessful(slot).await.map_err(derive!(
+            boot_control_service.isSlotMarkedSuccessful(slot).await.map_err(derive!(
                 SdvStatusCode::Internal,
                 format!("IBootControl::isSlotMarkedSuccessful({}) failed", slot)
             ))?;
@@ -126,16 +151,19 @@ impl BootControlService for BinderBootControlService {
     }
 
     async fn is_slot_bootable(&self, slot: i32) -> SdvResult<bool> {
-        let is_slot_bootable =
-            self.boot_control_service.isSlotBootable(slot).await.map_err(derive!(
-                SdvStatusCode::Internal,
-                format!("IBootControl::isSlotBootable({}) failed", slot)
-            ))?;
+        lock_or_err!(self, boot_control_service, "IBootControl service unavailable");
+
+        let is_slot_bootable = boot_control_service.isSlotBootable(slot).await.map_err(derive!(
+            SdvStatusCode::Internal,
+            format!("IBootControl::isSlotBootable({}) failed", slot)
+        ))?;
         Ok(is_slot_bootable)
     }
 
     async fn set_slot_as_unbootable(&self, slot: i32) -> SdvResult<()> {
-        self.boot_control_service.setSlotAsUnbootable(slot).await.map_err(derive!(
+        lock_or_err!(self, boot_control_service, "IBootControl service unavailable");
+
+        boot_control_service.setSlotAsUnbootable(slot).await.map_err(derive!(
             SdvStatusCode::Internal,
             format!("IBootControl::setSlotAsUnbootable({}) failed", slot)
         ))?;

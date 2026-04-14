@@ -23,6 +23,38 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 
+/// Example usage:
+/// lock_or_err(self.my_service, my_service, my_service_guard, "MyService is unavailable");
+///
+/// Lock the mutex returned by PersistentBinderAsync::get_binder(). The mutex guard returned
+/// by calling lock() on the mutex remains in scope as $guard.
+///
+/// If the Option within the mutex guard is Some, write that to $service. If the Option
+/// within is None, return an SdvStatus::Err immediately with code SdvStatusCode::Unavailable and
+/// message $message.
+///
+/// Example usage, alternate form:
+/// lock_or_err(self, my_service, "MyService is unavailable");
+///
+/// Same behavior as above, however the locations and names of the resources change.
+///
+/// The service with member name $name is accessed from $self ($self.$name). The mutex guard
+/// is saved as `service_guard` within the scope, so be sure nothing else is named this to
+/// avoid name collisions.
+#[macro_export]
+macro_rules! lock_or_err {
+    ($self:ident, $name:ident, $message:expr) => {
+        lock_or_err!($self.$name, $name, service_guard, $message);
+    };
+    ($persistent_binder:expr, $service:ident, $guard:ident, $message:expr) => {
+        let $guard = $persistent_binder.get_binder().lock().await;
+
+        let $service = $guard
+            .as_ref()
+            .ok_or_else(|| SdvStatus::with_message(SdvStatusCode::Unavailable, $message))?;
+    };
+}
+
 type BoxedFuture<T> = Pin<Box<dyn Future<Output = T> + Send + Sync>>;
 type BinderFetcherResult<T> = Result<Strong<T>, StatusCode>;
 
@@ -121,5 +153,71 @@ impl<T: FromIBinder + ?Sized> PersistentBinderAsync<T> {
                 warn!("Retrying connection...");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockPersistentBinder {
+        binder: Arc<Mutex<Option<String>>>,
+    }
+
+    impl MockPersistentBinder {
+        fn get_binder(&self) -> &Arc<Mutex<Option<String>>> {
+            &self.binder
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lock_or_err_success() {
+        let binder = Arc::new(Mutex::new(Some("success".to_string())));
+        let mock = MockPersistentBinder { binder };
+
+        let result: SdvResult<()> = async {
+            lock_or_err!(mock, service, guard, "unavailable");
+            assert_eq!(service, "success");
+            Ok(())
+        }
+        .await;
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_lock_or_err_failure() {
+        let binder = Arc::new(Mutex::new(None));
+        let mock = MockPersistentBinder { binder };
+
+        let result: SdvResult<()> = async {
+            lock_or_err!(mock, _service, guard, "unavailable message");
+            Ok(())
+        }
+        .await;
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.status_code(), SdvStatusCode::Unavailable);
+        assert!(err.to_string().contains("unavailable message"));
+    }
+
+    struct Wrapper {
+        my_service: MockPersistentBinder,
+    }
+
+    #[tokio::test]
+    async fn test_lock_or_err_short_form() {
+        let binder = Arc::new(Mutex::new(Some("success".to_string())));
+        let wrapper = Wrapper { my_service: MockPersistentBinder { binder } };
+
+        let result: SdvResult<()> = async {
+            lock_or_err!(wrapper, my_service, "unavailable");
+            assert_eq!(my_service, "success");
+            Ok(())
+        }
+        .await;
+
+        assert!(result.is_ok());
     }
 }

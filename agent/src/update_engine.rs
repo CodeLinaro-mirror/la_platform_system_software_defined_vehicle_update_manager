@@ -36,7 +36,7 @@ use tokio::sync::mpsc::UnboundedSender;
 // Returns a SdvStatusCode::Internal for any other type of error (eg. permissions).
 // Example usage: .map_err(map_update_engine_error!("Update isn't running", "Request error"))
 macro_rules! map_update_engine_error {
-    ($failed_precondition_message:expr, $internal_failure_message:expr) => {
+    ($failed_precondition_message:expr_2021, $internal_failure_message:expr_2021) => {
         |e| {
             if e.exception_code() == ExceptionCode::SERVICE_SPECIFIC
                 && e.service_specific_error() == 1

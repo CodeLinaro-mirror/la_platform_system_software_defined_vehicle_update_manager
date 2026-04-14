@@ -42,7 +42,7 @@ use update_manager_api::{
 /// Example usage: assert!(check_metadata(UpdateMetadata::System { /* SystemUpdatePayload */ }, System))
 #[macro_export]
 macro_rules! check_metadata {
-    ($enum_var:expr, $variant:ident) => {
+    ($enum_var:expr_2021, $variant:ident) => {
         matches!($enum_var, UpdateMetadata::$variant(_))
     };
 }
@@ -441,7 +441,7 @@ impl UpdateManagerState for Prepare {
 
                 // The call to "event_matches_metadata_type" above ensures that this condition is
                 // always true.
-                if let UpdateMetadata::ServiceBundle(ref mut service_bundle) = &mut metadata {
+                if let UpdateMetadata::ServiceBundle(service_bundle) = &mut metadata {
                     service_bundle.submitted_apex_info = apex_infos;
                 }
 
@@ -2458,7 +2458,7 @@ mod tests {
                 UpdateManagerEvent::ApexServiceSubmitSuccess(ref apex_infos) => {
                     let mut metadata = source.metadata().unwrap().clone();
 
-                    if let UpdateMetadata::ServiceBundle(ref mut service_bundle) = &mut metadata {
+                    if let UpdateMetadata::ServiceBundle(service_bundle) = &mut metadata {
                         service_bundle.submitted_apex_info = apex_infos.clone();
                     } else {
                         panic!("Handling an ApexServiceSubmitSuccess event on a non ServiceBundle update");

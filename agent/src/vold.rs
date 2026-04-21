@@ -41,11 +41,18 @@ pub trait VoldService: Send + Sync {
     async fn commit_changes(&self) -> SdvResult<()>;
 }
 
-pub struct VdcVoldService {}
+pub struct VdcVoldService {
+    vdc_path: String,
+}
 
 impl VdcVoldService {
     pub fn new() -> Self {
-        VdcVoldService {}
+        VdcVoldService { vdc_path: VDC_COMMAND.to_string() }
+    }
+
+    #[cfg(test)]
+    fn with_path(path: &str) -> Self {
+        VdcVoldService { vdc_path: path.to_string() }
     }
 }
 
@@ -53,42 +60,52 @@ impl VdcVoldService {
 #[async_trait]
 impl VoldService for VdcVoldService {
     async fn start_checkpoint(&self, boot_attempts: i32) -> SdvResult<()> {
-        let vdc_output = Command::new(VDC_COMMAND)
-            .args(["checkpoint", "startCheckpoint", &boot_attempts.to_string()])
-            .output()
-            .await
-            .map_err(derive!(
+        self.run_vdc_command(&["checkpoint", "startCheckpoint", &boot_attempts.to_string()]).await
+    }
+
+    async fn commit_changes(&self) -> SdvResult<()> {
+        self.run_vdc_command(&["checkpoint", "commitChanges"]).await
+    }
+}
+
+impl VdcVoldService {
+    async fn run_vdc_command(&self, args: &[&str]) -> SdvResult<()> {
+        let vdc_output =
+            Command::new(&self.vdc_path).args(args).output().await.map_err(derive!(
                 SdvStatusCode::Internal,
-                "Failed to start startCheckpoint through vdc"
+                format!("Failed to run {} with args {args:?} through vdc", self.vdc_path)
             ))?;
 
         if !vdc_output.status.success() {
             return Err(SdvStatus::with_message(
                 SdvStatusCode::Internal,
-                format!("startCheckpoint failed: {vdc_output:?}"),
+                format!("{} failed with args {args:?}: {vdc_output:?}", self.vdc_path),
             ));
         }
 
         Ok(())
     }
+}
 
-    async fn commit_changes(&self) -> SdvResult<()> {
-        let vdc_output = Command::new(VDC_COMMAND)
-            .args(["checkpoint", "commitChanges"])
-            .output()
-            .await
-            .map_err(derive!(
-                SdvStatusCode::Internal,
-                "Failed to start commitChanges through vdc"
-            ))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        if !vdc_output.status.success() {
-            return Err(SdvStatus::with_message(
-                SdvStatusCode::Internal,
-                format!("commitChanges failed: {vdc_output:?}"),
-            ));
-        }
+    #[tokio::test]
+    async fn test_start_checkpoint_fails_if_command_missing() {
+        let service = VdcVoldService::with_path("/non/existent/vdc");
+        let result = service.start_checkpoint(1).await;
 
-        Ok(())
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().status_code(), SdvStatusCode::Internal);
+    }
+
+    #[tokio::test]
+    async fn test_commit_changes_fails_if_command_missing() {
+        let service = VdcVoldService::with_path("/non/existent/vdc");
+        let result = service.commit_changes().await;
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().status_code(), SdvStatusCode::Internal);
     }
 }

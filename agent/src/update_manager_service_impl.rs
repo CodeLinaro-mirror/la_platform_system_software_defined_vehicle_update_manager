@@ -1309,6 +1309,32 @@ mod tests {
         }
     }
 
+    async fn assert_service_bundle_prepare_success(ctx: &mut TestContext) {
+        // Wait for the prepare step to finish
+        let update_state_start =
+            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
+        let update_state_end =
+            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
+
+        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
+            assert_eq!(
+                update_manager_status.update_state.enum_value().unwrap(),
+                ApiUpdateState::PREPARE
+            );
+        } else {
+            panic!("Unexpected StatusUpdate: {update_state_start:?}");
+        }
+
+        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
+            assert_eq!(
+                update_manager_status.update_state.enum_value().unwrap(),
+                ApiUpdateState::PREPARE_COMPLETE
+            );
+        } else {
+            panic!("Unexpected StatusUpdate: {update_state_end:?}");
+        }
+    }
+
     #[test]
     fn test_get_unused_session_id_empty_app_staging_directory_returns_1() {
         let app_staging_dir = tempdir().unwrap();
@@ -1649,42 +1675,27 @@ mod tests {
         )
         .await;
 
-        let update_state_cancel =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_state_rollback =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_state_ready =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
         // THEN the Rollback() request should succeed and the update should be cancelled
         assert!(rollback_result.is_ok());
 
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_cancel {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_CANCEL
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_cancel:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_rollback {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_ROLLBACK
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_rollback:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_ready {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::READY
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_ready:?}");
-        }
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE_CANCEL,
+        )
+        .await;
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE_ROLLBACK,
+        )
+        .await;
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::READY,
+        )
+        .await;
 
         // Callbacks should only be sent if the service changes states. After the above state
         // changes, no more state changes should occur. Verify this by ensuring no pending
@@ -1731,11 +1742,21 @@ mod tests {
         )
         .await;
 
-        let update_state_suspend =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
+        // THEN the update should be suspended then resumed
+        assert!(suspend_result.is_ok());
 
-        let update_state_suspend_complete =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE_SUSPEND,
+        )
+        .await;
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE_SUSPEND_COMPLETE,
+        )
+        .await;
 
         let resume_result = UpdateManagerService::Resume(
             &service_impl,
@@ -1744,41 +1765,14 @@ mod tests {
         )
         .await;
 
-        let update_state_resume =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-        // THEN the update should be suspended then resumed
-        assert!(suspend_result.is_ok());
         assert!(resume_result.is_ok());
 
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_suspend {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_SUSPEND
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_suspend:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) =
-            update_state_suspend_complete
-        {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_SUSPEND_COMPLETE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_suspend_complete:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_resume {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_resume:?}");
-        }
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE,
+        )
+        .await;
 
         // Callbacks should only be sent if the service changes states. After the above state
         // changes, no more state changes should occur. Verify this by ensuring no pending
@@ -1819,34 +1813,22 @@ mod tests {
         // WHEN VPM indicates the VPM is suspending and then resuming
         ctx.power_state_report_sender.send(PowerStateReport::SUSPEND_TO_RAM_POST_FINISH).unwrap();
 
-        let update_state_suspend =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-        let update_state_suspend_complete =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE_SUSPEND,
+        )
+        .await;
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE_SUSPEND_COMPLETE,
+        )
+        .await;
 
         ctx.power_state_report_sender.send(PowerStateReport::SUSPEND_TO_RAM_EXIT).unwrap();
 
         // THEN the update should be suspended but not resumed
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_suspend {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_SUSPEND
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_suspend:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) =
-            update_state_suspend_complete
-        {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_SUSPEND_COMPLETE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_suspend_complete:?}");
-        }
 
         // Callbacks should only be sent if the service changes states. After the above state
         // changes, no more state changes should occur. Verify this by ensuring no pending
@@ -1932,33 +1914,12 @@ mod tests {
     async fn test_system_update_prepare_with_missing_offset_and_size_succeeds() {
         // GIVEN that a valid system update is present on the system
         let temp_dirs = TempDirs::new();
-        let mut mock_services = MockServices::new();
-        mock_services
-            .boot_control_service
-            .expect_get_current_slot()
-            .times(1)
-            .returning(|| Ok(/* initial_boot_slot=*/ 1));
-        mock_services
-            .power_state_client
-            .expect_power_state_report_processing_complete()
-            .times(1)
-            .returning(|| Ok(()));
-        mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
+        let (mut ctx, service_impl, mut requested_system_update_payload) =
+            setup_system_update_environment(&temp_dirs).await;
 
-        let (mut ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
-        let service_impl = UpdateManagerServiceImpl::new_with_paths(
-            init,
-            temp_dirs.ota_package.path(),
-            &ctx.save_state_path,
-        )
-        .await
-        .unwrap();
-        let mut requested_system_update_payload = make_system_update_payload();
         requested_system_update_payload.payload_offset = None;
         requested_system_update_payload.payload_size = None;
         requested_system_update_payload.header_key_value_pairs.clear();
-
-        subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
 
         // WHEN a prepare request is sent
         let result = UpdateManagerService::Prepare(
@@ -1973,42 +1934,11 @@ mod tests {
         )
         .await;
 
-        // Wait for the prepare step to finish
-        let update_state_start =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_progress =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_state_end =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
         // THEN the prepare request should succeed and the UpdateEngine system API
         // should be called with the correct payload details.
         assert!(result.is_ok());
 
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_start:?}");
-        }
-
-        if let StatusUpdate::UpdateProgress(update_progress) = update_progress {
-            assert_eq!(update_progress.status_code, 0);
-            assert_eq!(update_progress.percentage, 1.0);
-        } else {
-            panic!("Unexpected StatusUpdate: {update_progress:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_COMPLETE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_end:?}");
-        }
+        assert_prepare_success(&mut ctx).await;
 
         // Callbacks should only be sent if the service changes states. After the above state
         // changes, no more state changes should occur. Verify this by ensuring no pending
@@ -2157,11 +2087,8 @@ mod tests {
         .await
         .expect("Failure when calling UpdateManagerService::Activate");
 
-        wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
+        assert_system_activate_pre_reboot_success(&mut ctx).await;
 
-        wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-        wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
         // WHEN the Rollback() request is sent.
         let rollback_result = UpdateManagerService::Rollback(
             &service_impl,
@@ -2170,27 +2097,19 @@ mod tests {
         )
         .await;
 
-        let update_state_rollback =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_rollback {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_ROLLBACK
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_rollback:?}");
-        }
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::ACTIVATE_PRE_REBOOT_ROLLBACK,
+        )
+        .await;
         // After Rollback() should eventually return to READY
-        let update_state_ready =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_ready {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::READY
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_ready:?}");
-        }
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::READY,
+        )
+        .await;
         // THEN the Rollback() request should succeed.
         assert!(rollback_result.is_ok());
 
@@ -2545,33 +2464,11 @@ mod tests {
         )
         .await;
 
-        // Wait for the prepare step to finish
-        let update_state_start =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_state_end =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
         // THEN the prepare request should succeed and the ApexService API
         // should be called with the correct payload details.
         assert!(result.is_ok());
 
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_start:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_COMPLETE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_end:?}");
-        }
+        assert_service_bundle_prepare_success(&mut ctx).await;
 
         // Callbacks should only be sent if the service changes states. After the above state
         // changes, no more state changes should occur. Verify this by ensuring no pending
@@ -2642,32 +2539,21 @@ mod tests {
         )
         .await;
 
-        // Wait for the prepare step to finish
-        let update_state_start =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        let update_state_end =
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
         // THEN the prepare request should fail as the APEX is not signed properly.
         assert!(result.is_ok());
 
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_start:?}");
-        }
-
-        if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-            assert_eq!(
-                update_manager_status.update_state.enum_value().unwrap(),
-                ApiUpdateState::PREPARE_FAILURE
-            );
-        } else {
-            panic!("Unexpected StatusUpdate: {update_state_end:?}");
-        }
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE,
+        )
+        .await;
+        wait_for_callback_with_state(
+            &mut ctx.callback_receiver,
+            STATE_CHANGE_TIMEOUT,
+            ApiUpdateState::PREPARE_FAILURE,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2736,9 +2622,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Wait for the prepare step to finish
-        wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-        wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
+        assert_service_bundle_prepare_success(&mut ctx).await;
 
         // WHEN an activate request is sent
         let result = UpdateManagerService::Activate(

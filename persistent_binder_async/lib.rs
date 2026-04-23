@@ -43,10 +43,10 @@ use tokio::sync::{Mutex, Notify};
 /// avoid name collisions.
 #[macro_export]
 macro_rules! lock_or_err {
-    ($self:ident, $name:ident, $message:expr) => {
+    ($self:ident, $name:ident, $message:expr_2021) => {
         lock_or_err!($self.$name, $name, service_guard, $message);
     };
-    ($persistent_binder:expr, $service:ident, $guard:ident, $message:expr) => {
+    ($persistent_binder:expr_2021, $service:ident, $guard:ident, $message:expr_2021) => {
         let $guard = $persistent_binder.get_binder().lock().await;
 
         let $service = $guard

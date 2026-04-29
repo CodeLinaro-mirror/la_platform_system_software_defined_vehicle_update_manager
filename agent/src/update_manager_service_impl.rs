@@ -1335,6 +1335,50 @@ mod tests {
         assert_update_state(ctx, ApiUpdateState::PREPARE_COMPLETE).await;
     }
 
+    async fn prepare_and_activate_system_update(
+        ctx: &mut TestContext,
+        service_impl: &UpdateManagerServiceImpl,
+        payload: &SystemUpdatePayloadProto,
+    ) {
+        UpdateManagerService::Prepare(
+            service_impl,
+            make_service_fqin(),
+            &PrepareRequest {
+                payload: Some(PrepareRequestPayload::SystemUpdatePayload(payload.clone())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_prepare_success(ctx).await;
+
+        UpdateManagerService::Activate(
+            service_impl,
+            make_service_fqin(),
+            &ActivateRequest::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_system_activate_pre_reboot_success(ctx).await;
+    }
+
+    async fn assert_update_state_with_get_status(
+        service_impl: &UpdateManagerServiceImpl,
+        expected_state: ApiUpdateState,
+    ) {
+        let status_result = UpdateManagerService::GetStatus(
+            service_impl,
+            make_service_fqin(),
+            &GetStatusRequest::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status_result.update_manager_status.update_state.unwrap(), expected_state);
+    }
+
     #[test]
     fn test_get_unused_session_id_empty_app_staging_directory_returns_1() {
         let app_staging_dir = tempdir().unwrap();
@@ -3174,27 +3218,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_uninstall_apex_succeeds() {
-        let temp_dirs = TempDirs::new();
-        let mut mock_services = MockServices::new();
+    async fn setup_uninstall_test(
+        temp_dirs: &TempDirs,
+        mock_services: MockServices,
+    ) -> (UpdateManagerServiceImpl, String, i64) {
         let module_name = String::from("any.name");
-        let version_code = 1;
-        let module_path = String::from("some/random/path");
-        fake_active_apex(
-            &mut mock_services,
-            module_name.clone(),
-            version_code,
-            module_path.clone(),
-        );
-        mock_services
-            .apex_service
-            .expect_unstage_packages()
-            .withf(move |paths| paths[0] == module_path)
-            .times(1)
-            .returning(|_| Ok(()));
-        mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
+        let version_code = 1i64;
         let (ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
         let service_impl = UpdateManagerServiceImpl::new_with_paths(
             init,
@@ -3203,6 +3232,25 @@ mod tests {
         )
         .await
         .unwrap();
+        (service_impl, module_name, version_code)
+    }
+
+    #[tokio::test]
+    async fn test_uninstall_apex_succeeds() {
+        let temp_dirs = TempDirs::new();
+        let mut mock_services = MockServices::new();
+        let module_path = String::from("some/random/path");
+        fake_active_apex(&mut mock_services, String::from("any.name"), 1, module_path.clone());
+        mock_services
+            .apex_service
+            .expect_unstage_packages()
+            .withf(move |paths| paths[0] == module_path)
+            .times(1)
+            .returning(|_| Ok(()));
+        mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
+
+        let (service_impl, module_name, version_code) =
+            setup_uninstall_test(&temp_dirs, mock_services).await;
 
         let apex_uninstall_request = make_uninstall_apex_request(module_name, version_code);
 
@@ -3220,15 +3268,8 @@ mod tests {
     async fn test_uninstall_apex_unstage_fails() {
         let temp_dirs = TempDirs::new();
         let mut mock_services = MockServices::new();
-        let module_name = String::from("any.name");
-        let version_code = 1;
         let module_path = String::from("some/random/path");
-        fake_active_apex(
-            &mut mock_services,
-            module_name.clone(),
-            version_code,
-            module_path.clone(),
-        );
+        fake_active_apex(&mut mock_services, String::from("any.name"), 1, module_path.clone());
         mock_services
             .apex_service
             .expect_unstage_packages()
@@ -3239,14 +3280,8 @@ mod tests {
             });
         mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-        let (ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
-        let service_impl = UpdateManagerServiceImpl::new_with_paths(
-            init,
-            temp_dirs.ota_package.path(),
-            &ctx.save_state_path,
-        )
-        .await
-        .unwrap();
+        let (service_impl, module_name, version_code) =
+            setup_uninstall_test(&temp_dirs, mock_services).await;
 
         let apex_uninstall_request = make_uninstall_apex_request(module_name, version_code);
 
@@ -3265,8 +3300,6 @@ mod tests {
     async fn test_uninstall_apex_get_active_fails() {
         let temp_dirs = TempDirs::new();
         let mut mock_services = MockServices::new();
-        let module_name = String::from("any.name");
-        let version_code = 1;
         mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
         mock_services
             .apex_service
@@ -3274,14 +3307,8 @@ mod tests {
             .times(1)
             .returning(|| Err(SdvStatus::new(SdvStatusCode::NotFound)));
 
-        let (ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
-        let service_impl = UpdateManagerServiceImpl::new_with_paths(
-            init,
-            temp_dirs.ota_package.path(),
-            &ctx.save_state_path,
-        )
-        .await
-        .unwrap();
+        let (service_impl, module_name, version_code) =
+            setup_uninstall_test(&temp_dirs, mock_services).await;
 
         let apex_uninstall_request = make_uninstall_apex_request(module_name, version_code);
 
@@ -3300,25 +3327,17 @@ mod tests {
     async fn test_uninstall_apex_module_name_fails() {
         let temp_dirs = TempDirs::new();
         let mut mock_services = MockServices::new();
-        let module_name = String::from("any.name");
-        let version_code = 1;
         let module_path = String::from("some/random/path");
         fake_active_apex(
             &mut mock_services,
             String::from("other.module.name"),
-            version_code,
+            1,
             module_path.clone(),
         );
         mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-        let (ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
-        let service_impl = UpdateManagerServiceImpl::new_with_paths(
-            init,
-            temp_dirs.ota_package.path(),
-            &ctx.save_state_path,
-        )
-        .await
-        .unwrap();
+        let (service_impl, module_name, version_code) =
+            setup_uninstall_test(&temp_dirs, mock_services).await;
 
         let apex_uninstall_request = make_uninstall_apex_request(module_name, version_code);
 
@@ -3337,20 +3356,12 @@ mod tests {
     async fn test_uninstall_apex_version_code_fails() {
         let temp_dirs = TempDirs::new();
         let mut mock_services = MockServices::new();
-        let module_name = String::from("any.name");
-        let version_code = 1;
         let module_path = String::from("some/random/path");
-        fake_active_apex(&mut mock_services, module_name.clone(), 100, module_path.clone());
+        fake_active_apex(&mut mock_services, String::from("any.name"), 100, module_path.clone());
 
         mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-        let (ctx, init) = TestContext::new(temp_dirs.as_temp_paths(), mock_services);
-        let service_impl = UpdateManagerServiceImpl::new_with_paths(
-            init,
-            temp_dirs.ota_package.path(),
-            &ctx.save_state_path,
-        )
-        .await
-        .unwrap();
+        let (service_impl, module_name, version_code) =
+            setup_uninstall_test(&temp_dirs, mock_services).await;
 
         let apex_uninstall_request = make_uninstall_apex_request(module_name, version_code);
 
@@ -3371,93 +3382,12 @@ mod tests {
         let temp_paths = temp_dirs.as_temp_paths();
         let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut mock_services = MockServices::new();
-            mock_services
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
-                .returning(|| Ok(/* initial_boot_slot=*/ 1));
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
 
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            assert_prepare_success(&mut ctx).await;
-
-            let result = UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await;
-
-            let update_state_start =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_progress =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_state_end =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            assert!(result.is_ok());
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_start:?}");
-            }
-
-            if let StatusUpdate::UpdateProgress(update_progress) = update_progress {
-                assert_eq!(update_progress.status_code, IDLE);
-                assert_eq!(update_progress.percentage, STATUS_UPDATE_PERCENTAGE_ACTIVE);
-            } else {
-                panic!("Unexpected StatusUpdate: {update_progress:?}");
-            }
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_end:?}");
-            }
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
         }
 
-        let ota_package_path = temp_paths.ota_package.clone();
         {
             let mut new_mock_services = MockServices::new();
             new_mock_services
@@ -3479,7 +3409,6 @@ mod tests {
                 .unwrap();
         }
 
-        let ota_package_path = temp_paths.ota_package.clone();
         {
             let mut new_mock_services = MockServices::new();
             new_mock_services
@@ -3498,18 +3427,11 @@ mod tests {
             .await
             .unwrap();
 
-            let status_result = UpdateManagerService::GetStatus(
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
+            .await;
         }
     }
 
@@ -3550,78 +3472,12 @@ mod tests {
                 .withf(move |retry| *retry == SERVICE_BUNDLE_UPDATE_RETRIES)
                 .returning(|_| Ok(()));
 
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
+            let (mut ctx, service_impl, payload, _service_bundle_dir) =
+                setup_service_bundle_update_environment(&temp_dirs, mock_services).await;
 
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let service_bundle_dir = tempdir().unwrap();
-
-            let requested_service_bundle_update_payload = make_service_bundle_update_payload(
-                service_bundle_dir.path(),
-                SignedApexType::ValidSignedApex,
-                SERVICE_BUNDLE_UPDATE_RETRIES,
-            );
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::ServiceBundleUpdatePayload(
-                        requested_service_bundle_update_payload.clone().into(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let result = UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await;
-
-            // Wait for the activate pre-reboot step to finish
-            let update_state_start =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_state_end =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            assert!(result.is_ok());
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_start:?}");
-            }
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_end:?}");
-            }
+            prepare_and_activate_service_bundle(&mut ctx, &service_impl, &payload).await;
         }
 
-        let ota_package_path = temp_paths.ota_package.clone();
         {
             let mut new_mock_services = MockServices::new();
 
@@ -3640,16 +3496,11 @@ mod tests {
 
             let (ctx, init) = TestContext::new(temp_paths.clone(), new_mock_services);
 
-            let _service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
+            UpdateManagerServiceImpl::new_with_paths(init, &ota_package_path, &ctx.save_state_path)
+                .await
+                .unwrap();
         }
 
-        let ota_package_path = temp_paths.ota_package.clone();
         {
             let mut new_mock_services = MockServices::new();
 
@@ -3669,18 +3520,11 @@ mod tests {
             .await
             .unwrap();
 
-            let status_result = UpdateManagerService::GetStatus(
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
+            .await;
         }
     }
 
@@ -3688,81 +3532,23 @@ mod tests {
     async fn test_fail_to_mark_boot_complete_activate_post_reboot_rollback_complete_succeeds() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
 
         // Scope 1: Pre-Reboot Activation
         {
-            let mut mock_services = MockServices::new();
-            mock_services
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
-                .returning(|| Ok(1));
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
 
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
 
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
+                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE,
             )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            assert_prepare_success(&mut ctx).await;
-
-            UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Activate");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-            );
+            .await;
         }
         // --- Scope 2: Post-Reboot Activation and Trigger Rollback
-        let ota_package_path = temp_paths.ota_package.clone();
         {
+            let ota_package_path = temp_paths.ota_package.clone();
             let mut mock_services_post_reboot_activate = MockServices::new();
 
             // new_slot = 0 (system successfully booted to new slot)
@@ -3804,18 +3590,11 @@ mod tests {
             .await
             .unwrap();
 
-            let status_pre_rollback = UpdateManagerService::GetStatus(
+            assert_update_state_with_get_status(
                 &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_pre_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
+            .await;
 
             UpdateManagerService::Rollback(
                 &service_impl_post_reboot,
@@ -3825,18 +3604,11 @@ mod tests {
             .await
             .expect("Failure when calling UpdateManagerService::Rollback");
 
-            let status_post_rollback = UpdateManagerService::GetStatus(
+            assert_update_state_with_get_status(
                 &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_post_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
+            .await;
         } // End of Scope 2
     }
 

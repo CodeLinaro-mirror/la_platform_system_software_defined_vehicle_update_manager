@@ -3218,6 +3218,21 @@ mod tests {
         );
     }
 
+    async fn setup_post_reboot_service(
+        temp_paths: &TempPaths,
+        mock_services: MockServices,
+    ) -> (UpdateManagerServiceImpl, TestContext) {
+        let (ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
+        let service_impl = UpdateManagerServiceImpl::new_with_paths(
+            init,
+            &temp_paths.ota_package,
+            &ctx.save_state_path,
+        )
+        .await
+        .unwrap();
+        (service_impl, ctx)
+    }
+
     async fn setup_uninstall_test(
         temp_dirs: &TempDirs,
         mock_services: MockServices,
@@ -3387,7 +3402,6 @@ mod tests {
 
             prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
         }
-
         {
             let mut new_mock_services = MockServices::new();
             new_mock_services
@@ -3399,6 +3413,7 @@ mod tests {
             new_mock_services
                 .boot_control_service
                 .expect_is_slot_marked_successful()
+                .withf(|&slot| slot == 0)
                 .times(1)
                 .returning(|_| Ok(false));
 
@@ -3539,12 +3554,6 @@ mod tests {
                 setup_system_update_environment(&temp_dirs).await;
 
             prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
-
-            assert_update_state_with_get_status(
-                &service_impl,
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE,
-            )
-            .await;
         }
         // --- Scope 2: Post-Reboot Activation and Trigger Rollback
         {
@@ -3616,9 +3625,65 @@ mod tests {
     async fn test_activate_post_reboot_rollback_complete_system_update_success_recovery() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
 
         // Scope 1: Pre-Reboot Activation
+        {
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
+
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
+        }
+
+        // --- Scope 2: Post-Reboot Activation and Trigger Rollback
+        {
+            let mut mock_services = MockServices::new();
+            mock_services
+                .boot_control_service
+                .expect_get_current_slot()
+                .times(1)
+                .returning(|| Ok(0));
+            mock_services
+                .boot_control_service
+                .expect_is_slot_marked_successful()
+                .withf(|&slot| slot == 0)
+                .times(1)
+                .returning(|_| Ok(false));
+            mock_services
+                .boot_control_service
+                .expect_revert_to_slot()
+                .withf(|&slot| slot == 1)
+                .times(1)
+                .returning(|_| Ok(()));
+            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
+
+            let (service_impl, ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
+
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
+            )
+            .await;
+
+            UpdateManagerService::Rollback(
+                &service_impl,
+                make_service_fqin(),
+                &RollbackRequest::default(),
+            )
+            .await
+            .expect("Failure when calling UpdateManagerService::Rollback");
+
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
+            )
+            .await;
+
+            let fake_update_engine_test_details =
+                ctx.fake_update_engine_test_details.lock().unwrap();
+            assert!(fake_update_engine_test_details.reset_status_called);
+        }
+
+        // Scope 3: Post-Rollback Reboot/Restart to test recovery logic
         {
             let mut mock_services = MockServices::new();
             mock_services
@@ -3626,614 +3691,174 @@ mod tests {
                 .expect_get_current_slot()
                 .times(1)
                 .returning(|| Ok(1));
-
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-
             mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            assert_prepare_success(&mut ctx).await;
-
-            UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Activate");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-            );
+            assert_update_state_with_get_status(&service_impl, ApiUpdateState::READY).await;
         }
-        // --- Scope 2: Post-Reboot Activation and Trigger Rollback
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut mock_services_post_reboot_activate = MockServices::new();
-
-            // new_slot = 0 (system successfully booted to new slot)
-            mock_services_post_reboot_activate
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
-                .returning(|| Ok(0));
-
-            mock_services_post_reboot_activate
-                .boot_control_service
-                .expect_is_slot_marked_successful()
-                .withf(|&slot| slot == 0)
-                .times(1)
-                .returning(|_| Ok(false));
-
-            // Rollback to initial_slot = 1
-            mock_services_post_reboot_activate
-                .boot_control_service
-                .expect_revert_to_slot()
-                .withf(|&slot| slot == 1)
-                .times(1)
-                .returning(|_| Ok(()));
-
-            mock_services_post_reboot_activate
-                .apex_service
-                .expect_mark_boot_successful()
-                .times(1)
-                .returning(|| Ok(()));
-
-            let (ctx, init) =
-                TestContext::new(temp_paths.clone(), mock_services_post_reboot_activate);
-
-            let service_impl_post_reboot = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let status_pre_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_pre_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
-
-            UpdateManagerService::Rollback(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &RollbackRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Rollback");
-
-            let status_post_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_post_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
-
-            let fake_update_engine_test_details =
-                ctx.fake_update_engine_test_details.lock().unwrap();
-            assert!(fake_update_engine_test_details.reset_status_called);
-
-            // At this point, the state is ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE.
-            // Persisting this state here, and allowing 'service_impl_post_reboot' to go out of scope,
-            // simulates the update manager service shutting down after completing its rollback actions.
-            // The next scope will simulate its restart after the VM Reboot.
-        } // End of Scope 2
-
-        // Scope 3: Post-Rollback Reboot/Restart to test recovery logic
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut mock_services_restart = MockServices::new();
-
-            // initial_slot = 1
-            mock_services_restart
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
-                .returning(|| Ok(1));
-
-            mock_services_restart
-                .apex_service
-                .expect_mark_boot_successful()
-                .times(1)
-                .returning(|| Ok(()));
-
-            let (ctx, init) = TestContext::new(temp_paths.clone(), mock_services_restart);
-
-            let service_impl_final = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let status_final_result = UpdateManagerService::GetStatus(
-                &service_impl_final,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_final_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::READY
-            );
-        } // End of Scope 3
     }
 
     #[tokio::test]
     async fn test_activate_post_reboot_rollback_complete_system_update_resume_state() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
 
-        // Scope 1: Pre-Reboot Activation (UNCHANGED from success_recovery test)
+        // Scope 1: Pre-Reboot Activation
+        {
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
+
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
+        }
+
+        // Scope 2: Post-Reboot Activation and Trigger Rollback
         {
             let mut mock_services = MockServices::new();
             mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
-                .returning(|| Ok(1)); // Hardcoded initial_slot = 1
-
+                .returning(|| Ok(0));
             mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload(); // System update
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            assert_prepare_success(&mut ctx).await;
-
-            UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Activate");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-            );
-            // State is implicitly saved here (ACTIVATE_PRE_REBOOT_COMPLETE)
-        } // End of Scope 1
-
-        // Scope 2: Post-Reboot Activation and Trigger Rollback (UNCHANGED from success_recovery test)
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut mock_services_post_reboot_activate = MockServices::new();
-
-            // Mocks for initial service start in post-reboot:
-            mock_services_post_reboot_activate
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
-                .returning(|| Ok(0)); // Successfully booted to new slot (0)
-
-            mock_services_post_reboot_activate
                 .boot_control_service
                 .expect_is_slot_marked_successful()
                 .withf(|&slot| slot == 0)
                 .times(1)
                 .returning(|_| Ok(false));
-
-            // Mocks for Rollback process:
-            mock_services_post_reboot_activate
+            mock_services
                 .boot_control_service
                 .expect_revert_to_slot()
-                .withf(|&slot| slot == 1) // Revert to initial slot (1)
+                .withf(|&slot| slot == 1)
                 .times(1)
                 .returning(|_| Ok(()));
+            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            mock_services_post_reboot_activate
-                .apex_service
-                .expect_mark_boot_successful()
-                .times(1)
-                .returning(|| Ok(()));
+            let (service_impl, ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let (ctx, init) = TestContext::new(
-                temp_paths.clone(), // Use original temp_dirs for ctx creation
-                mock_services_post_reboot_activate,
-            );
-
-            let service_impl_post_reboot = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
+            .await;
 
-            // At this point, the service should be in ACTIVATE_POST_REBOOT_COMPLETE
-            let status_pre_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_pre_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
-
-            // Trigger Rollback for System Update
             UpdateManagerService::Rollback(
-                &service_impl_post_reboot,
+                &service_impl,
                 make_service_fqin(),
                 &RollbackRequest::default(),
             )
             .await
             .expect("Failure when calling UpdateManagerService::Rollback");
 
-            // The state should now be ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            let status_post_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_post_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
+            .await;
 
             let fake_update_engine_test_details =
                 ctx.fake_update_engine_test_details.lock().unwrap();
             assert!(fake_update_engine_test_details.reset_status_called);
-            // State is implicitly persisted here (ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE)
-        } // End of Scope 2
+        }
 
-        // Scope 3: Post-Rollback Reboot/Restart to test recovery logic (MODIFIED)
-        let ota_package_path = temp_paths.ota_package.clone();
+        // Scope 3: Post-Rollback Reboot/Restart to test recovery logic
         {
-            let mut mock_services_restart = MockServices::new();
-
-            // ********************************************************************************
-            // Mocks for `check_system_update_status_and_recover` for ActivatePostRebootRollbackComplete
-            // We want `current_slot != initial_slot` to be TRUE to hit the `None` branch.
-            // ********************************************************************************
-
-            // Mock get_current_slot to return a slot *different* from initial_slot (1)
-            // This makes `current_slot != initial_slot` true (0 != 1)
-            mock_services_restart
+            let mut mock_services = MockServices::new();
+            mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
-                .returning(|| Ok(0)); // Hardcoded 0, different from 1
+                .returning(|| Ok(0));
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), mock_services_restart);
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let service_impl_final = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            let status_final_result = UpdateManagerService::GetStatus(
-                &service_impl_final,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            // ********************************************************************************
-            // ASSERTION: Expected state should remain ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            // ********************************************************************************
-            assert_eq!(
-                status_final_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
-        } // End of Scope 3
+            .await;
+        }
     }
 
     #[tokio::test]
     async fn test_activate_post_reboot_rollback_complete_system_update_get_current_slot_error() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
 
         // Scope 1: Pre-Reboot Activation
+        {
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
+
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
+        }
+
+        // Scope 2: Post-Reboot Activation and Trigger Rollback
         {
             let mut mock_services = MockServices::new();
             mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
-                .returning(|| Ok(1));
-
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            assert_prepare_success(&mut ctx).await;
-
-            UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Activate");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-            );
-        }
-        // Scope 2: Post-Reboot Activation and Trigger Rollback
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut mock_services_post_reboot_activate = MockServices::new();
-
-            // new_slot = 0 (system successfully booted to new slot)
-            mock_services_post_reboot_activate
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
                 .returning(|| Ok(0));
-
-            mock_services_post_reboot_activate
+            mock_services
                 .boot_control_service
                 .expect_is_slot_marked_successful()
                 .withf(|&slot| slot == 0)
                 .times(1)
                 .returning(|_| Ok(false));
-
-            // Rollback to initial_slot = 1
-            mock_services_post_reboot_activate
+            mock_services
                 .boot_control_service
                 .expect_revert_to_slot()
                 .withf(|&slot| slot == 1)
                 .times(1)
                 .returning(|_| Ok(()));
+            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            mock_services_post_reboot_activate
-                .apex_service
-                .expect_mark_boot_successful()
-                .times(1)
-                .returning(|| Ok(()));
+            let (service_impl, ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let (ctx, init) =
-                TestContext::new(temp_paths.clone(), mock_services_post_reboot_activate);
-            let service_impl_post_reboot = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            // At this point, service_impl_post_reboot should be in ACTIVATE_POST_REBOOT_COMPLETE
-            // due to loading the saved state and successful check_system_update_status_and_recover.
-            let status_pre_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_pre_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
+            .await;
 
             UpdateManagerService::Rollback(
-                &service_impl_post_reboot,
+                &service_impl,
                 make_service_fqin(),
                 &RollbackRequest::default(),
             )
             .await
             .expect("Failure when calling UpdateManagerService::Rollback");
 
-            let status_post_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_post_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
+            .await;
 
             let fake_update_engine_test_details =
                 ctx.fake_update_engine_test_details.lock().unwrap();
             assert!(fake_update_engine_test_details.reset_status_called);
-
-            // At this point, the state is ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE.
-            // Persisting this state here, and allowing 'service_impl_post_reboot' to go out of scope,
-            // simulates the update manager service shutting down after completing its rollback actions.
-            // The next scope will simulate its restart after the VM Reboot from the diagram.
-        } // End of Scope 2
+        }
 
         // Scope 3: Post-Rollback Reboot/Restart to test recovery logic
-        let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut mock_services_restart = MockServices::new();
+            let mut mock_services = MockServices::new();
+            mock_services.boot_control_service.expect_get_current_slot().times(1).returning(|| {
+                Err(SdvStatus::with_message(
+                    SdvStatusCode::Internal,
+                    "IBootControl::getCurrentSlot() failed",
+                ))
+            });
 
-            mock_services_restart
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
-                .returning(|| {
-                    Err(SdvStatus::with_message(
-                        SdvStatusCode::Internal,
-                        "IBootControl::getCurrentSlot() failed".to_string(),
-                    ))
-                });
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), mock_services_restart);
-
-            let service_impl_final = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            let status_final_result = UpdateManagerService::GetStatus(
-                &service_impl_final,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_final_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
+            .await;
         }
     }
 
@@ -4241,223 +3866,100 @@ mod tests {
     async fn test_activate_post_reboot_rollback_complete_system_update_different_slot_recovery() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
 
         // Scope 1: Pre-Reboot Activation
+        {
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
+
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
+
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE,
+            )
+            .await;
+        }
+
+        // Scope 2: Post-Reboot Activation and Trigger Rollback
         {
             let mut mock_services = MockServices::new();
             mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
-                .returning(|| Ok(1));
-
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            // PREPARE
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            // PREPARE_COMPLETE
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            // ACTIVATE_PRE_REBOOT
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Activate");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-            );
-            // State is ACTIVATE_PRE_REBOOT_COMPLETE and saved.
-            // Service_impl goes out of scope, simulating first reboot.
-        }
-
-        // Scope 2: Post-Reboot Activation and Trigger Rollback
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut mock_services_post_reboot_activate = MockServices::new();
-
-            // new_slot = 0 (system successfully booted to new slot)
-            mock_services_post_reboot_activate
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
                 .returning(|| Ok(0));
-
-            mock_services_post_reboot_activate
+            mock_services
                 .boot_control_service
                 .expect_is_slot_marked_successful()
                 .withf(|&slot| slot == 0)
                 .times(1)
                 .returning(|_| Ok(false));
-
-            // Rollback to initial_slot = 1
-            mock_services_post_reboot_activate
+            mock_services
                 .boot_control_service
                 .expect_revert_to_slot()
                 .withf(|&slot| slot == 1)
                 .times(1)
                 .returning(|_| Ok(()));
+            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            mock_services_post_reboot_activate
-                .apex_service
-                .expect_mark_boot_successful()
-                .times(1)
-                .returning(|| Ok(()));
+            let (service_impl, ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let (ctx, init) =
-                TestContext::new(temp_paths.clone(), mock_services_post_reboot_activate);
-            let service_impl_post_reboot = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            // At this point, service_impl_post_reboot should be in ACTIVATE_POST_REBOOT_COMPLETE
-            // due to loading the saved state and successful check_system_update_status_and_recover.
-            let status_pre_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_pre_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
+            .await;
 
             UpdateManagerService::Rollback(
-                &service_impl_post_reboot,
+                &service_impl,
                 make_service_fqin(),
                 &RollbackRequest::default(),
             )
             .await
             .expect("Failure when calling UpdateManagerService::Rollback");
 
-            let status_post_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_post_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
+            .await;
 
             let fake_update_engine_test_details =
                 ctx.fake_update_engine_test_details.lock().unwrap();
             assert!(fake_update_engine_test_details.reset_status_called);
-            // At this point, the state is ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE.
-            // Persisting this state here, and allowing 'service_impl_post_reboot' to go out of scope,
-            // simulates the update manager service shutting down after completing its rollback actions.
-            // The next scope will simulate its restart after the VM Reboot from the diagram.
-        } // End of Scope 2
+        }
 
         // Scope 3: Post-Rollback Reboot/Restart to test recovery logic
-        let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut mock_services_restart = MockServices::new();
-
-            mock_services_restart
+            let mut mock_services = MockServices::new();
+            mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
                 .returning(|| Ok(0));
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), mock_services_restart);
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let service_impl_final = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            let status_final_result = UpdateManagerService::GetStatus(
-                &service_impl_final,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_final_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
+            .await;
         }
     }
 
     #[tokio::test]
     async fn test_activate_post_reboot_rollback_complete_service_bundle_success_recovery() {
         use apex_aidl_interface::aidl::android::apex::ApexSessionInfo::ApexSessionInfo;
-
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
         const EXPECTED_SESSION_ID: i32 = 1;
         let expected_child_session_ids = vec![2];
 
         // Scope 1: Pre-Rollback Activation (Prepare -> Activate -> ACTIVATE_PRE_REBOOT_COMPLETE)
         {
             let mut mock_services = MockServices::new();
-
             mock_services
                 .apex_service
                 .expect_submit_staged_session()
@@ -4467,98 +3969,36 @@ mod tests {
                         && child_session_ids == expected_child_session_ids
                 })
                 .returning(|_, _| Ok(make_fake_apex_info_list()));
-
             mock_services
                 .apex_service
                 .expect_mark_staged_session_ready()
                 .times(1)
                 .withf(move |session_id| *session_id == EXPECTED_SESSION_ID)
                 .returning(|_| Ok(()));
-
             mock_services
                 .vold_service
                 .expect_start_checkpoint()
                 .times(1)
                 .withf(move |retry| *retry == SERVICE_BUNDLE_UPDATE_RETRIES)
                 .returning(|_| Ok(()));
-
             mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
+            let (mut ctx, service_impl, payload, _service_bundle_dir) =
+                setup_service_bundle_update_environment(&temp_dirs, mock_services).await;
 
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
+            prepare_and_activate_service_bundle(&mut ctx, &service_impl, &payload).await;
 
-            let service_bundle_dir = tempdir().unwrap();
-            let requested_service_bundle_update_payload = make_service_bundle_update_payload(
-                service_bundle_dir.path(),
-                SignedApexType::ValidSignedApex,
-                SERVICE_BUNDLE_UPDATE_RETRIES,
-            );
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::ServiceBundleUpdatePayload(
-                        requested_service_bundle_update_payload.clone().into(),
-                    )),
-                    ..Default::default()
-                },
+                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE,
             )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Activate");
-
-            // ACTIVATE_PRE_REBOOT
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            // ACTIVATE_PRE_REBOOT_COMPLETE
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-            );
+            .await;
         }
 
-        // Scope 2: Post-Reboot Activation & Trigger Rollback
-        let ota_package_path = temp_paths.ota_package.clone();
+        // Scope 2: Post-Reboot Activation and Trigger Rollback
         {
-            let mut mock_services_post_reboot_activate = MockServices::new();
-
-            mock_services_post_reboot_activate
-                .vold_service
-                .expect_start_checkpoint()
-                .withf(|&retry| retry == 0)
-                .times(1)
-                .returning(|_| Ok(()));
-
-            mock_services_post_reboot_activate
+            let mut mock_services = MockServices::new();
+            mock_services
                 .apex_service
                 .expect_get_staged_session_info()
                 .times(1)
@@ -4570,123 +4010,71 @@ mod tests {
                         ..Default::default()
                     })
                 });
-
-            // Mocks for Rollback process:
-            mock_services_post_reboot_activate
+            mock_services
                 .apex_service
                 .expect_revert_active_sessions()
                 .times(1)
                 .returning(|| Ok(()));
-            mock_services_post_reboot_activate
-                .apex_service
-                .expect_mark_boot_successful()
+            mock_services
+                .vold_service
+                .expect_start_checkpoint()
+                .withf(|&retry| retry == 0)
                 .times(1)
-                .returning(|| Ok(()));
+                .returning(|_| Ok(()));
+            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            let (ctx, init) =
-                TestContext::new(temp_paths.clone(), mock_services_post_reboot_activate);
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let service_impl_post_reboot = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
+            .await;
 
-            // Confirm state is ACTIVATE_POST_REBOOT_COMPLETE
-            let status_pre_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_pre_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
-
-            // Trigger Rollback for Service Bundle
             UpdateManagerService::Rollback(
-                &service_impl_post_reboot,
+                &service_impl,
                 make_service_fqin(),
                 &RollbackRequest::default(),
             )
             .await
             .expect("Failure when calling UpdateManagerService::Rollback");
 
-            // Confirm state is ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            let status_post_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
+            .await;
+        }
 
-            assert_eq!(
-                status_post_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
-
-            // At this point, the state is ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE.
-            // Persisting this state here, and allowing 'service_impl_post_reboot' to go out of scope,
-            // simulates the update manager service shutting down after completing its rollback actions.
-            // The next scope will simulate its restart after the VM Reboot.
-        } // End of Scope 2
-
-        // Scope 3: Post-Rollback Reboot/Restart to test recovery logic
-        let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut mock_services_restart = MockServices::new();
-
-            mock_services_restart
+            let mut mock_services = MockServices::new();
+            mock_services
                 .apex_service
                 .expect_get_active_packages()
                 .times(1)
                 .returning(|| Ok(make_fake_apex_service_apex_info()));
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), mock_services_restart);
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let service_impl_final = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            let status_final_result = UpdateManagerService::GetStatus(
-                &service_impl_final,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_final_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
-        } // End of Scope 3
+            .await;
+        }
     }
 
     #[tokio::test]
     async fn test_activate_post_reboot_rollback_complete_service_bundle_ready_recovery() {
         use apex_aidl_interface::aidl::android::apex::ApexSessionInfo::ApexSessionInfo;
-
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
         const EXPECTED_SESSION_ID: i32 = 1;
         let expected_child_session_ids = vec![2];
 
         // Scope 1: Pre-Rollback Activation (Prepare -> Activate -> ACTIVATE_PRE_REBOOT_COMPLETE)
         {
             let mut mock_services = MockServices::new();
-
             mock_services
                 .apex_service
                 .expect_submit_staged_session()
@@ -4696,100 +4084,42 @@ mod tests {
                         && child_session_ids == expected_child_session_ids
                 })
                 .returning(|_, _| Ok(make_fake_apex_info_list()));
-
             mock_services
                 .apex_service
                 .expect_mark_staged_session_ready()
                 .times(1)
                 .withf(move |session_id| *session_id == EXPECTED_SESSION_ID)
                 .returning(|_| Ok(()));
-
             mock_services
                 .vold_service
                 .expect_start_checkpoint()
                 .times(1)
                 .withf(move |retry| *retry == SERVICE_BUNDLE_UPDATE_RETRIES)
                 .returning(|_| Ok(()));
-
             mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
+            let (mut ctx, service_impl, payload, _service_bundle_dir) =
+                setup_service_bundle_update_environment(&temp_dirs, mock_services).await;
 
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
+            prepare_and_activate_service_bundle(&mut ctx, &service_impl, &payload).await;
 
-            let service_bundle_dir = tempdir().unwrap();
-            let requested_service_bundle_update_payload = make_service_bundle_update_payload(
-                service_bundle_dir.path(),
-                SignedApexType::ValidSignedApex,
-                SERVICE_BUNDLE_UPDATE_RETRIES,
-            );
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::ServiceBundleUpdatePayload(
-                        requested_service_bundle_update_payload.clone().into(),
-                    )),
-                    ..Default::default()
-                },
+                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE,
             )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            // PREPARE
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            // PREPARE_COMPLETE
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Activate");
-
-            // ACTIVATE_PRE_REBOOT
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            // ACTIVATE_PRE_REBOOT_COMPLETE
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-            );
+            .await;
         }
 
         // Scope 2: Post-Reboot Activation & Trigger Rollback
-        let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut mock_services_post_reboot_activate = MockServices::new();
-
-            mock_services_post_reboot_activate
+            let mut mock_services = MockServices::new();
+            mock_services
                 .vold_service
                 .expect_start_checkpoint()
                 .withf(|&retry| retry == 0)
                 .times(1)
                 .returning(|_| Ok(()));
-
-            mock_services_post_reboot_activate
+            mock_services
                 .apex_service
                 .expect_get_staged_session_info()
                 .times(1)
@@ -4801,254 +4131,81 @@ mod tests {
                         ..Default::default()
                     })
                 });
-
-            // Mocks for Rollback process:
-            mock_services_post_reboot_activate
+            mock_services
                 .apex_service
                 .expect_revert_active_sessions()
                 .times(1)
                 .returning(|| Ok(()));
-            mock_services_post_reboot_activate
-                .apex_service
-                .expect_mark_boot_successful()
-                .times(1)
-                .returning(|| Ok(()));
+            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            let (ctx, init) =
-                TestContext::new(temp_paths.clone(), mock_services_post_reboot_activate);
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let service_impl_post_reboot = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
+            .await;
 
-            // Confirm state is ACTIVATE_POST_REBOOT_COMPLETE
-            let status_pre_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_pre_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
-
-            // Trigger Rollback for Service Bundle
             UpdateManagerService::Rollback(
-                &service_impl_post_reboot,
+                &service_impl,
                 make_service_fqin(),
                 &RollbackRequest::default(),
             )
             .await
             .expect("Failure when calling UpdateManagerService::Rollback");
 
-            // Confirm state is ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            let status_post_rollback = UpdateManagerService::GetStatus(
-                &service_impl_post_reboot,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+            assert_update_state_with_get_status(
+                &service_impl,
+                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_post_rollback.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE
-            );
-
-            // At this point, the state is ACTIVATE_POST_REBOOT_ROLLBACK_COMPLETE.
-            // Persisting this state here, and allowing 'service_impl_post_reboot' to go out of scope,
-            // simulates the update manager service shutting down after completing its rollback actions.
-            // The next scope will simulate its restart after the VM Reboot.
-        } // End of Scope 2
+            .await;
+        }
 
         // Scope 3: Post-Rollback Reboot/Restart to test recovery logic
-        let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut mock_services_restart = MockServices::new();
-
-            mock_services_restart.apex_service.expect_get_active_packages().times(1).returning(
-                || {
-                    Ok(vec![]) // Return an EMPTY vector. This ensures check_submitted_apexes_active returns false.
-                },
-            );
-            mock_services_restart
+            let mut mock_services = MockServices::new();
+            mock_services
                 .apex_service
-                .expect_mark_boot_successful()
+                .expect_get_active_packages()
                 .times(1)
-                .returning(|| Ok(()));
+                .returning(|| Ok(vec![]));
+            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), mock_services_restart);
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
 
-            let service_impl_final = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let status_final_result = UpdateManagerService::GetStatus(
-                &service_impl_final,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_final_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::READY
-            );
-        } // End of Scope 3
+            assert_update_state_with_get_status(&service_impl, ApiUpdateState::READY).await;
+        }
     }
 
     #[tokio::test]
     async fn test_activate_pre_reboot_complete_check_system_update_get_current_slot_error() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
+        {
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
+        }
         {
             let mut mock_services = MockServices::new();
-            mock_services
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
-                .returning(|| Ok(/* initial_boot_slot=*/ 1));
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
+            mock_services.boot_control_service.expect_get_current_slot().times(1).returning(|| {
+                Err(SdvStatus::with_message(
+                    SdvStatusCode::Internal,
+                    "IBootControl::getCurrentSlot() failed",
+                ))
+            });
 
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
+            let (_service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
+        }
 
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
+        {
+            let (service_impl, _ctx) =
+                setup_post_reboot_service(&temp_paths, MockServices::new()).await;
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let result = UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
+                ApiUpdateState::ACTIVATE_PRE_REBOOT_FAILURE,
             )
             .await;
-
-            // Wait for the activate pre-reboot step to finish
-            let update_state_start =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_progress =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_state_end =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            assert!(result.is_ok());
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_start:?}");
-            }
-
-            if let StatusUpdate::UpdateProgress(update_progress) = update_progress {
-                assert_eq!(update_progress.status_code, IDLE);
-                assert_eq!(update_progress.percentage, STATUS_UPDATE_PERCENTAGE_ACTIVE);
-            } else {
-                panic!("Unexpected StatusUpdate: {update_progress:?}");
-            }
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_end:?}");
-            }
-        }
-
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut new_mock_services = MockServices::new();
-            new_mock_services.boot_control_service.expect_get_current_slot().times(1).returning(
-                || {
-                    Err(SdvStatus::with_message(
-                        SdvStatusCode::Internal,
-                        "IBootControl::getCurrentSlot() failed".to_string(),
-                    ))
-                },
-            );
-
-            let (ctx, init) = TestContext::new(temp_paths.clone(), new_mock_services);
-
-            UpdateManagerServiceImpl::new_with_paths(init, &ota_package_path, &ctx.save_state_path)
-                .await
-                .unwrap();
-        }
-
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let new_mock_services = MockServices::new();
-
-            let (ctx, init) = TestContext::new(temp_paths.clone(), new_mock_services);
-
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let status_result = UpdateManagerService::GetStatus(
-                &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_FAILURE,
-            );
         }
     }
 
@@ -5056,153 +4213,43 @@ mod tests {
     async fn test_activate_post_reboot_complete_check_system_update_get_curr_slot_err() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
+        {
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
+        }
         {
             let mut mock_services = MockServices::new();
             mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
-                .returning(|| Ok(/* initial_boot_slot=*/ 1));
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failure when calling UpdateManagerService::Prepare");
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let result = UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await;
-
-            // Wait for the activate pre-reboot step to finish
-            let update_state_start =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_progress =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_state_end =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            assert!(result.is_ok());
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_start:?}");
-            }
-
-            if let StatusUpdate::UpdateProgress(update_progress) = update_progress {
-                assert_eq!(update_progress.status_code, IDLE);
-                assert_eq!(update_progress.percentage, STATUS_UPDATE_PERCENTAGE_ACTIVE);
-            } else {
-                panic!("Unexpected StatusUpdate: {update_progress:?}");
-            }
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_end:?}");
-            }
-        }
-
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut new_mock_services = MockServices::new();
-            new_mock_services
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
                 .returning(|| Ok(0));
-
-            new_mock_services
+            mock_services
                 .boot_control_service
                 .expect_is_slot_marked_successful()
+                .withf(|&slot| slot == 0)
                 .times(1)
                 .returning(|_| Ok(false));
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), new_mock_services);
-
-            UpdateManagerServiceImpl::new_with_paths(init, &ota_package_path, &ctx.save_state_path)
-                .await
-                .unwrap();
+            let (_service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
         }
 
-        let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut new_mock_services = MockServices::new();
-            new_mock_services.boot_control_service.expect_get_current_slot().times(1).returning(
-                || {
-                    Err(SdvStatus::with_message(
-                        SdvStatusCode::Internal,
-                        "IBootControl::getCurrentSlot() failed".to_string(),
-                    ))
-                },
-            );
+            let mut mock_services = MockServices::new();
+            mock_services.boot_control_service.expect_get_current_slot().times(1).returning(|| {
+                Err(SdvStatus::with_message(
+                    SdvStatusCode::Internal,
+                    "IBootControl::getCurrentSlot() failed",
+                ))
+            });
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), new_mock_services);
-
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let status_result = UpdateManagerService::GetStatus(
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_POST_REBOOT_COMPLETE
-            );
+            .await;
         }
     }
 
@@ -5210,150 +4257,42 @@ mod tests {
     async fn test_activate_post_reboot_complete_check_system_update_fails_same_slot() {
         let temp_dirs = TempDirs::new();
         let temp_paths = temp_dirs.as_temp_paths();
-        let ota_package_path = temp_paths.ota_package.clone();
+        {
+            let (mut ctx, service_impl, payload) =
+                setup_system_update_environment(&temp_dirs).await;
+            prepare_and_activate_system_update(&mut ctx, &service_impl, &payload).await;
+        }
         {
             let mut mock_services = MockServices::new();
             mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
-                .returning(|| Ok(/* initial_boot_slot=*/ 1));
-            mock_services
-                .power_state_client
-                .expect_power_state_report_processing_complete()
-                .times(1)
-                .returning(|| Ok(()));
-            mock_services.apex_service.expect_mark_boot_successful().times(1).returning(|| Ok(()));
-
-            let (mut ctx, init) = TestContext::new(temp_paths.clone(), mock_services);
-
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let requested_system_update_payload = make_system_update_payload();
-
-            subscribe_and_wait_for_state(&mut ctx, &service_impl, ApiUpdateState::READY).await;
-
-            UpdateManagerService::Prepare(
-                &service_impl,
-                make_service_fqin(),
-                &PrepareRequest {
-                    payload: Some(PrepareRequestPayload::SystemUpdatePayload(
-                        requested_system_update_payload.clone(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-            wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT).await;
-
-            let result = UpdateManagerService::Activate(
-                &service_impl,
-                make_service_fqin(),
-                &ActivateRequest::default(),
-            )
-            .await;
-
-            // Wait for the activate pre-reboot step to finish
-            let update_state_start =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_progress =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            let update_state_end =
-                wait_for_successful_callback(&mut ctx.callback_receiver, STATE_CHANGE_TIMEOUT)
-                    .await;
-            assert!(result.is_ok());
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_start {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_start:?}");
-            }
-
-            if let StatusUpdate::UpdateProgress(update_progress) = update_progress {
-                assert_eq!(update_progress.status_code, IDLE);
-                assert_eq!(update_progress.percentage, STATUS_UPDATE_PERCENTAGE_ACTIVE);
-            } else {
-                panic!("Unexpected StatusUpdate: {update_progress:?}");
-            }
-
-            if let StatusUpdate::UpdateManagerStatus(update_manager_status) = update_state_end {
-                assert_eq!(
-                    update_manager_status.update_state.enum_value().unwrap(),
-                    ApiUpdateState::ACTIVATE_PRE_REBOOT_COMPLETE
-                );
-            } else {
-                panic!("Unexpected StatusUpdate: {update_state_end:?}");
-            }
-        }
-
-        let ota_package_path = temp_paths.ota_package.clone();
-        {
-            let mut new_mock_services = MockServices::new();
-            new_mock_services
-                .boot_control_service
-                .expect_get_current_slot()
-                .times(1)
                 .returning(|| Ok(0));
-
-            new_mock_services
+            mock_services
                 .boot_control_service
                 .expect_is_slot_marked_successful()
+                .withf(|&slot| slot == 0)
                 .times(1)
                 .returning(|_| Ok(false));
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), new_mock_services);
-
-            UpdateManagerServiceImpl::new_with_paths(init, &ota_package_path, &ctx.save_state_path)
-                .await
-                .unwrap();
+            let (_service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
         }
 
-        let ota_package_path = temp_paths.ota_package.clone();
         {
-            let mut new_mock_services = MockServices::new();
-            new_mock_services
+            let mut mock_services = MockServices::new();
+            mock_services
                 .boot_control_service
                 .expect_get_current_slot()
                 .times(1)
                 .returning(|| Ok(1));
 
-            let (ctx, init) = TestContext::new(temp_paths.clone(), new_mock_services);
-
-            let service_impl = UpdateManagerServiceImpl::new_with_paths(
-                init,
-                &ota_package_path,
-                &ctx.save_state_path,
-            )
-            .await
-            .unwrap();
-
-            let status_result = UpdateManagerService::GetStatus(
+            let (service_impl, _ctx) = setup_post_reboot_service(&temp_paths, mock_services).await;
+            assert_update_state_with_get_status(
                 &service_impl,
-                make_service_fqin(),
-                &GetStatusRequest::default(),
+                ApiUpdateState::ACTIVATE_PRE_REBOOT_FAILURE,
             )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                status_result.update_manager_status.update_state.unwrap(),
-                ApiUpdateState::ACTIVATE_PRE_REBOOT_FAILURE
-            );
+            .await;
         }
     }
 }

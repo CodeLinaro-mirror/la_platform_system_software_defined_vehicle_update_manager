@@ -73,7 +73,6 @@ rust_binary {
         "src/main.rs",
     ],
     prefer_rlib: true,
-    system_ext_specific: true,
 }
 
 rust_test {

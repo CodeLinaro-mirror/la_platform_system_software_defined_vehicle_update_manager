@@ -21,10 +21,8 @@ use async_trait::async_trait;
 use binder::{StatusCode, Strong};
 use binder_tokio::Tokio;
 use mockall::automock;
-use persistent_binder_async::{lock_or_err, PersistentBinderAsync};
-use sdv_status_rs::{derive, SdvResult, SdvStatus, SdvStatusCode};
-use std::future::Future;
-use std::pin::Pin;
+use persistent_binder_async::{PersistentBinderAsync, lock_or_err};
+use sdv_status_rs::{SdvResult, SdvStatus, SdvStatusCode, derive};
 use std::sync::Arc;
 
 /// Given a boot slot, get its opposite slot.
@@ -83,27 +81,17 @@ pub struct BinderBootControlService {
 impl BinderBootControlService {
     pub async fn new() -> SdvResult<Self> {
         Ok(BinderBootControlService {
-            boot_control_service: PersistentBinderAsync::new(
-                BinderBootControlService::get_binder_service,
-            )
+            boot_control_service: PersistentBinderAsync::new(|| {
+                Box::pin(BinderBootControlService::get_binder_service())
+            })
             .await?,
         })
     }
 
-    fn get_binder_service() -> Pin<
-        Box<
-            dyn Future<Output = Result<Strong<dyn IBootControlAsync<Tokio>>, StatusCode>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    > {
-        Box::pin(async {
-            let descriptor =
-                String::from(<BpBootControl as IBootControlAsync<Tokio>>::get_descriptor())
-                    + "/default";
-            binder_tokio::wait_for_interface::<dyn IBootControlAsync<Tokio>>(&descriptor).await
-        })
+    async fn get_binder_service() -> Result<Strong<dyn IBootControlAsync<Tokio>>, StatusCode> {
+        let descriptor = String::from(<BpBootControl as IBootControlAsync<Tokio>>::get_descriptor())
+            + "/default";
+        binder_tokio::wait_for_interface::<dyn IBootControlAsync<Tokio>>(&descriptor).await
     }
 }
 

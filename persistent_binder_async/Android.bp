@@ -30,6 +30,9 @@ rust_library {
         "libsdv_status_rs",
         "libtokio",
     ],
+    proc_macros: [
+        "libasync_trait",
+    ],
     vendor_available: true,
 }
 
@@ -47,5 +50,8 @@ rust_test {
         "libbinder_tokio_rs",
         "libsdv_status_rs",
         "libtokio",
+    ],
+    proc_macros: [
+        "libasync_trait",
     ],
 }

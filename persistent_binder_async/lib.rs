@@ -15,6 +15,7 @@
  */
 //! Utility for connecting to async binder with reconnect on death notification.
 
+use async_trait::async_trait;
 use binder::{DeathRecipient, FromIBinder, IBinder, StatusCode, Strong};
 use log::{debug, info, warn};
 use sdv_status_rs::{SdvResult, SdvStatus, SdvStatusCode};
@@ -55,12 +56,15 @@ macro_rules! lock_or_err {
     };
 }
 
+/// Helper type alias for a pinned, boxed future.
 type BoxedFuture<T> = Pin<Box<dyn Future<Output = T> + Send + Sync>>;
+
 type BinderFetcherResult<T> = Result<Strong<T>, StatusCode>;
 
-// Type alias for the reconnect listener callback.
-// Needed by mockall to enable automock for the set_reconnect_listener fn.
-type ReconnectListener<T> = Box<dyn Fn(&Strong<T>) + Send + Sync>;
+/// Type alias for the reconnect listener callback.
+/// Needed by mockall to enable automock for the set_reconnect_listener fn.
+pub type ReconnectListener<T> =
+    Box<dyn Fn(&Strong<T>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Connection to async binder that reconnects on receiving death notification.
 pub struct PersistentBinderAsync<T: FromIBinder + ?Sized> {
@@ -93,12 +97,12 @@ impl<T: FromIBinder + ?Sized> PersistentBinderAsync<T> {
     }
 
     /// Returns the active async binder connection.
-    pub fn get_binder(self: &Arc<Self>) -> &Arc<Mutex<Option<Strong<T>>>> {
+    pub fn get_binder(&self) -> &Arc<Mutex<Option<Strong<T>>>> {
         &self.binder
     }
 
     /// Set callback for async binder reconnection.
-    pub async fn set_reconnect_listener(self: &Arc<Self>, listener: ReconnectListener<T>) {
+    pub async fn set_reconnect_listener(&self, listener: ReconnectListener<T>) {
         *self.reconnect_listener.lock().await = Some(listener);
     }
 
@@ -111,7 +115,9 @@ impl<T: FromIBinder + ?Sized> PersistentBinderAsync<T> {
         })?;
 
         let listener = self.reconnect_listener.lock().await;
-        listener.as_ref().inspect(|listener| listener(&binder));
+        if let Some(listener) = listener.as_ref() {
+            listener(&binder).await;
+        }
 
         let weak_self = Arc::downgrade(self);
         let callback = move || {
@@ -153,6 +159,31 @@ impl<T: FromIBinder + ?Sized> PersistentBinderAsync<T> {
                 warn!("Retrying connection...");
             }
         }
+    }
+}
+
+/// Trait abstraction for managing persistent async binder connections.
+/// Allows mocking the connection manager in unit tests.
+#[mockall::automock]
+#[async_trait]
+pub trait BinderConnectionManagerAsync<T: FromIBinder + ?Sized + 'static>: Send + Sync {
+    /// Returns a reference-counted mutex containing the active binder connection, if available.
+    fn get_binder(&self) -> &Arc<tokio::sync::Mutex<Option<Strong<T>>>>;
+
+    /// Sets a callback to be invoked when the binder connection is re-established.
+    async fn set_reconnect_listener(&self, listener: ReconnectListener<T>);
+}
+
+#[async_trait]
+impl<T: FromIBinder + ?Sized + 'static> BinderConnectionManagerAsync<T>
+    for PersistentBinderAsync<T>
+{
+    fn get_binder(&self) -> &Arc<tokio::sync::Mutex<Option<Strong<T>>>> {
+        self.get_binder()
+    }
+
+    async fn set_reconnect_listener(&self, listener: ReconnectListener<T>) {
+        self.set_reconnect_listener(listener).await;
     }
 }
 

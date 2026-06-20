@@ -19,10 +19,8 @@ mod tests {
     use google_sdv_persistent_binder_test::aidl::google::sdv::persistent_binder::test::IPersistentBinderTest::{BpPersistentBinderTest, IPersistentBinderTestAsync};
     use binder::{StatusCode, Strong};
     use binder_tokio::Tokio;
-    use std::future::Future;
-    use std::pin::Pin;
     use std::process::{Child, Command};
-    use persistent_binder_async::{PersistentBinderAsync};
+    use persistent_binder_async::PersistentBinderAsync;
 
     /// Stores the lifecycle of the test service process to ble able to kill the process in the testes.
     struct TestServiceHandle {
@@ -43,22 +41,13 @@ mod tests {
         TestServiceHandle { child }
     }
 
-    fn get_binder_service() -> Pin<
-        Box<
-            dyn Future<Output = Result<Strong<dyn IPersistentBinderTestAsync<Tokio>>, StatusCode>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    > {
-        Box::pin(async {
-            let descriptor = String::from(<BpPersistentBinderTest as IPersistentBinderTestAsync<
-                Tokio,
-            >>::get_descriptor())
-                + "/default";
-            binder_tokio::wait_for_interface::<dyn IPersistentBinderTestAsync<Tokio>>(&descriptor)
-                .await
-        })
+    async fn get_binder_service()
+    -> Result<Strong<dyn IPersistentBinderTestAsync<Tokio>>, StatusCode> {
+        let descriptor = String::from(<BpPersistentBinderTest as IPersistentBinderTestAsync<
+            Tokio,
+        >>::get_descriptor())
+            + "/default";
+        binder_tokio::wait_for_interface::<dyn IPersistentBinderTestAsync<Tokio>>(&descriptor).await
     }
 
     #[tokio::test]
@@ -69,13 +58,16 @@ mod tests {
         let mut service_handle = start_test_service();
         let (sender, mut recv) = tokio::sync::mpsc::channel::<()>(1);
         // Create the PersistentBinderAsync
-        let binder_connection = PersistentBinderAsync::new(get_binder_service)
+        let binder_connection = PersistentBinderAsync::new(|| Box::pin(get_binder_service()))
             .await
             .expect("Failed to create PersistentBinderAsync");
         binder_connection
             .set_reconnect_listener(Box::new(move |_| {
-                let res = sender.try_send(());
-                assert!(res.is_ok());
+                let sender = sender.clone();
+                Box::pin(async move {
+                    let res = sender.try_send(());
+                    assert!(res.is_ok());
+                })
             }))
             .await;
         // WHEN

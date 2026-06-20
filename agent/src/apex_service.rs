@@ -23,10 +23,8 @@ use async_trait::async_trait;
 use binder::{StatusCode, Strong};
 use binder_tokio::Tokio;
 use mockall::automock;
-use persistent_binder_async::{lock_or_err, PersistentBinderAsync};
-use sdv_status_rs::{derive, SdvResult, SdvStatus, SdvStatusCode};
-use std::future::Future;
-use std::pin::Pin;
+use persistent_binder_async::{PersistentBinderAsync, lock_or_err};
+use sdv_status_rs::{SdvResult, SdvStatus, SdvStatusCode, derive};
 use std::sync::Arc;
 
 #[automock]
@@ -76,22 +74,16 @@ pub struct BinderApexService {
 impl BinderApexService {
     pub async fn new() -> SdvResult<Self> {
         Ok(BinderApexService {
-            apex_service: PersistentBinderAsync::new(BinderApexService::get_binder_service).await?,
+            apex_service: PersistentBinderAsync::new(|| {
+                Box::pin(BinderApexService::get_binder_service())
+            })
+            .await?,
         })
     }
 
-    fn get_binder_service() -> Pin<
-        Box<
-            dyn Future<Output = Result<Strong<dyn IApexServiceAsync<Tokio>>, StatusCode>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    > {
-        Box::pin(async {
-            const DESCRIPTOR: &str = "apexservice";
-            binder_tokio::wait_for_interface::<dyn IApexServiceAsync<Tokio>>(DESCRIPTOR).await
-        })
+    async fn get_binder_service() -> Result<Strong<dyn IApexServiceAsync<Tokio>>, StatusCode> {
+        const DESCRIPTOR: &str = "apexservice";
+        binder_tokio::wait_for_interface::<dyn IApexServiceAsync<Tokio>>(DESCRIPTOR).await
     }
 }
 

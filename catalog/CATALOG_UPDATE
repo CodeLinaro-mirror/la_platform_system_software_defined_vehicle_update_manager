@@ -17,4 +17,3 @@
 # This is the catalog update file for the SDV Update Manager
 
 output_path: ".."
-vsidlc_gen_args: "--target-api pdk29"

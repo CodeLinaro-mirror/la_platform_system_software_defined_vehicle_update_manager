@@ -30,6 +30,6 @@ sdv_service_bundle_metadata {
   # Orchestration.
   native_library_path: "etc/sdv_service_bundles_manifest.textproto"
 
-  # Path to the Update Manger agent ACLs policy file.
-  authorization_policy_path: "etc/acl.textproto"
+  # Path to the Update Manager agent permissions policy file.
+  authorization_policy_path: "etc/permissions.textproto"
 }

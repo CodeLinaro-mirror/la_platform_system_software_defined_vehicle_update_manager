@@ -30,6 +30,7 @@ genrule {
         "vsidlc",
         "soong_zip",
         "generate_zip_catalog",
+        "avbtool",
     ],
     out: [
         "generated.zip",
@@ -41,5 +42,5 @@ genrule {
         "$(genDir) " +
         "$(out)" +
         " '$(locations :libupdate_manager_protos)'" +
-        " -- --target-api pdk29",
+        " -- --target-api latest",
 }
